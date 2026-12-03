@@ -9295,6 +9295,13 @@ typedef struct {
     GpBitmap *cache[2];
     int cachePage[2];
     DWORD cacheSig;
+    /* composited backdrop (frost + tint) kept once: rebuilding it per frame meant a full-screen
+       upscale with a colour matrix, which is what still stuttered on Windows 11 at high dpi */
+    Canvas bg;
+    int bgValid;
+    DWORD bgSig;
+    DWORD qDue;           /* search input is coalesced: a fast typist must not rebuild the page per key */
+    int qDirty;
 } LpCtx;
 
 static void LpPath(WCHAR *out) { PathCombineW(out, g_dir, L"launchpad.dat"); }
@@ -9570,6 +9577,80 @@ static void LpCacheFree(LpCtx *c) {
     }
     c->cacheSig = 0;
 }
+
+/* ---- backdrop cache -----------------------------------------------------------------------
+   The frosted backdrop used to be rebuilt on every frame: the 1/9-scale snapshot was upscaled to
+   the full screen through a colour matrix (GDI+'s slowest path) and then covered by a full-screen
+   tint. At 1440p and above that is 20-40 ms per frame, which is what still made the Win11
+   launchpad stutter no matter how few icons were on the page. The backdrop never changes while
+   the launchpad is open, so it is composited once into a surface we own and copied into the
+   canvas with a plain memcpy.                                                              */
+static DWORD LpBgSig(LpCtx *c) {
+    DWORD h = 2166136261u;
+    int v[9] = { c->W, c->H, g_dark, cfg.lpFrost, cfg.lpOpacity, cfg.blur, cfg.grpOpacity,
+                 c->frost.w, c->frost.h };
+    for (int i = 0; i < 9; i++) { h ^= (DWORD)v[i]; h *= 16777619u; }
+    return h;
+}
+
+static void LpBgFree(LpCtx *c) {
+    if (c->bgValid) { CanvasFree(&c->bg); c->bgValid = 0; }
+    c->bgSig = 0;
+}
+
+static BOOL LpBgEnsure(LpCtx *c) {
+    DWORD sig = LpBgSig(c);
+    if (c->bgValid && sig == c->bgSig) return TRUE;
+    if (!c->bgValid && !CanvasNew(&c->bg, c->W, c->H)) { CanvasFree(&c->bg); return FALSE; }
+    c->bgValid = 1;
+    c->bgSig = sig;
+    GpGraphics *g = c->bg.g;
+    if (!g || !c->bg.bits) { c->bgValid = 0; CanvasFree(&c->bg); c->bgSig = 0; return FALSE; }
+    int lpo = cfg.lpOpacity < 0 ? 0 : (cfg.lpOpacity > 100 ? 100 : cfg.lpOpacity);
+    GdipGraphicsClear(g, 0);
+    if (cfg.lpFrost && c->frost.gp) {
+        FrostSnapPaint(g, &c->frost, 0, 0, (float)c->W, (float)c->H, 0.f, lpo / 100.f);
+        FillRR(g, g_dark ? ARGBC(132 * lpo / 100, 12, 13, 18) : ARGBC(128 * lpo / 100, 238, 241, 248),
+               0, 0, (float)c->W, (float)c->H, 0.f);
+    } else {
+        FillRR(g, g_dark ? ARGBC(232 * lpo / 100, 12, 13, 18) : ARGBC(232 * lpo / 100, 238, 241, 248),
+               0, 0, (float)c->W, (float)c->H, 0);
+    }
+    return TRUE;
+}
+
+/* copy a rectangle of the cached backdrop back into the canvas: used to clear the cell an icon
+   was lifted out of, without repainting the whole screen */
+static void LpRestoreRect(LpCtx *c, int x, int y, int w, int h) {
+    if (!c->bgValid || !c->bg.bits || !c->cv.bits) return;
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = x + w > c->W ? c->W : x + w, y1 = y + h > c->H ? c->H : y + h;
+    if (x1 <= x0 || y1 <= y0) return;
+    SIZE_T bytes = (SIZE_T)(x1 - x0) * 4;
+    for (int yy = y0; yy < y1; yy++)
+        memcpy(c->cv.bits + ((SIZE_T)yy * (SIZE_T)c->W + (SIZE_T)x0) * 4,
+               c->bg.bits + ((SIZE_T)yy * (SIZE_T)c->W + (SIZE_T)x0) * 4, bytes);
+}
+
+/* blit one cached page at an integer offset, touching only the part that is on screen. The page
+   bitmap is exactly the canvas size, so this is a 1:1 copy: no scaling, no image attributes (the
+   wrap-mode attribute used to force GDI+ through its general resampling path). */
+static void LpBlitPage(GpGraphics *g, LpCtx *c, GpBitmap *img, int x) {
+    if (!img) return;
+    int w = c->W, h = c->H;
+    if (x >= w || x <= -w) return;
+    int sx = x < 0 ? -x : 0;
+    int dx = x < 0 ? 0 : x;
+    int vw = x < 0 ? w + x : w - x;
+    if (vw <= 0) return;
+    if (vw > w) vw = w;
+    GdipDrawImageRectRect(g, img, (REAL)dx, 0, (REAL)vw, (REAL)h, (REAL)sx, 0, (REAL)vw, (REAL)h, 2, NULL, NULL, NULL);
+}
+
+/* nearest-neighbour while sliding: at 1:1 it is pixel-exact and much cheaper than the bicubic
+   path the graphics context is set up with for icons */
+static void LpBlitFastBegin(GpGraphics *g) { GdipSetInterpolationMode(g, 5); GdipSetPixelOffsetMode(g, 3); }
+static void LpBlitFastEnd(GpGraphics *g) { GdipSetInterpolationMode(g, 7); GdipSetPixelOffsetMode(g, 4); }
 static GpBitmap *LpPageImage(LpCtx *c, int page) {
     DWORD sig = LpCacheSig(c);
     if (!c->cacheSig || sig != c->cacheSig) LpCacheFree(c);
@@ -9623,13 +9704,18 @@ static void LpFoldPanelLayout(LpCtx *c) {
 static void LpDraw(LpCtx *c, HWND h) {
     c->lastDraw = GetTickCount();
     GpGraphics *g = c->cv.g;
-    GdipGraphicsClear(g, 0);
     int lpo = cfg.lpOpacity < 0 ? 0 : (cfg.lpOpacity > 100 ? 100 : cfg.lpOpacity);
-    if (cfg.lpFrost && c->frost.gp && !c->dragging) {   /* skip the blur while dragging so the icon tracks the cursor */
-        FrostSnapPaint(g, &c->frost, 0, 0, (float)c->W, (float)c->H, 0.f, lpo / 100.f);
-        FillRR(g, g_dark ? ARGBC(132 * lpo / 100, 12, 13, 18) : ARGBC(128 * lpo / 100, 238, 241, 248), 0, 0, (float)c->W, (float)c->H, 0.f);
-    } else {
-        FillRR(g, g_dark ? ARGBC(232 * lpo / 100, 12, 13, 18) : ARGBC(232 * lpo / 100, 238, 241, 248), 0, 0, (float)c->W, (float)c->H, 0);
+    if (LpBgEnsure(c) && c->bg.bits && c->cv.bits) {
+        /* the backdrop was composited once: one memcpy instead of a full-screen blur + tint */
+        memcpy(c->cv.bits, c->bg.bits, (SIZE_T)c->W * (SIZE_T)c->H * 4);
+    } else {   /* no second surface: keep the old per-frame path */
+        GdipGraphicsClear(g, 0);
+        if (cfg.lpFrost && c->frost.gp) {
+            FrostSnapPaint(g, &c->frost, 0, 0, (float)c->W, (float)c->H, 0.f, lpo / 100.f);
+            FillRR(g, g_dark ? ARGBC(132 * lpo / 100, 12, 13, 18) : ARGBC(128 * lpo / 100, 238, 241, 248), 0, 0, (float)c->W, (float)c->H, 0.f);
+        } else {
+            FillRR(g, g_dark ? ARGBC(232 * lpo / 100, 12, 13, 18) : ARGBC(232 * lpo / 100, 238, 241, 248), 0, 0, (float)c->W, (float)c->H, 0);
+        }
     }
     ARGB tc = g_dark ? ARGBC(255, 240, 240, 245) : ARGBC(255, 28, 28, 34);
     ARGB sub = g_dark ? ARGBC(150, 210, 212, 222) : ARGBC(160, 70, 74, 88);
@@ -9669,35 +9755,68 @@ static void LpDraw(LpCtx *c, HWND h) {
         if (c->hover >= 0 && c->hover < cnt) {
             int p = c->hover / c->per, k = c->hover % c->per;
             if (p >= c->page - 1 && p <= c->page + 1) {
-                float shift = p * (float)c->W - c->off;
+                int shift = (int)floorf((float)(p * c->W) - c->off + 0.5f);
                 float x = c->gx + (k % c->cols) * c->cw + shift, y = c->gy + (k / c->cols) * c->ch;
                 FillRR(g, g_dark ? ARGBC(46, 255, 255, 255) : ARGBC(34, 0, 0, 0), x + 4, y + 2, c->cw - 8, c->ch - 8, 16);
             }
         }
+        BOOL fastSet = FALSE;
         for (int p = c->page - 1; p <= c->page + 1; p++) {
             if (p < 0 || p >= pages) continue;
-            float shift = p * (float)c->W - c->off;
+            int shift = (int)floorf((float)(p * c->W) - c->off + 0.5f);   /* whole pixels: a slide never needs resampling */
             if (shift >= c->W || shift <= -c->W) continue;   /* fully off screen: do not render / cache it */
             GpBitmap *img = LpPageImage(c, p);
-            if (img) GdipDrawImageRectRect(g, img, shift, 0, (REAL)c->W, (REAL)c->H, 0, 0, (REAL)c->W, (REAL)c->H, 2, g_attr, NULL, NULL);
-            else for (int k = 0; k < c->per; k++) {   /* no memory for the cache: draw that page the slow way */
+            if (img) {
+                if (!fastSet) { LpBlitFastBegin(g); fastSet = TRUE; }
+                LpBlitPage(g, c, img, shift);
+            } else for (int k = 0; k < c->per; k++) {   /* no memory for the cache: draw that page the slow way */
                 int idx = p * c->per + k;
                 if (idx >= cnt) break;
                 float x = c->gx + (k % c->cols) * c->cw + shift, y = c->gy + (k / c->cols) * c->ch;
                 LpDrawCell(c, g, idx, x, y, tc, FALSE);
             }
         }
+        if (fastSet) LpBlitFastEnd(g);
     } else {
-        for (int p = c->page - 1; p <= c->page + 1; p++) {
-            if (p < 0 || p >= pages) continue;
-            float shift = p * (float)c->W - c->off;
-            if (shift >= c->W || shift <= -c->W) continue;
-            for (int k = 0; k < c->per; k++) {
-                int idx = p * c->per + k;
-                if (idx >= cnt) break;
-                float x = c->gx + (k % c->cols) * c->cw + shift, y = c->gy + (k / c->cols) * c->ch;
-                if (idx == c->hover) FillRR(g, g_dark ? ARGBC(46, 255, 255, 255) : ARGBC(34, 0, 0, 0), x + 4, y + 2, c->cw - 8, c->ch - 8, 16);
-                LpDrawCell(c, g, idx, x, y, tc, idx == c->dragSrc);
+        /* dragging: blit the cached pages and clear only the cell the icon was lifted out of, instead
+           of laying out every icon and every label again for each mouse move */
+        BOOL fast = c->bgValid && !LpFiltered(c);
+        BOOL fastSet = FALSE;
+        if (fast) {
+            for (int p = c->page - 1; p <= c->page + 1; p++) {
+                if (p < 0 || p >= pages) continue;
+                int shift = (int)floorf((float)(p * c->W) - c->off + 0.5f);
+                if (shift >= c->W || shift <= -c->W) continue;
+                GpBitmap *img = LpPageImage(c, p);
+                if (!img) { fast = FALSE; break; }
+                if (!fastSet) { LpBlitFastBegin(g); fastSet = TRUE; }
+                LpBlitPage(g, c, img, shift);
+            }
+            if (fastSet) LpBlitFastEnd(g);
+            if (fast) {
+                int sp = c->dragSrc / c->per, sk = c->dragSrc % c->per;
+                if (c->dragSrc >= 0 && sp == c->page) {
+                    int shift = (int)floorf((float)(c->page * c->W) - c->off + 0.5f);
+                    /* clear exactly what the cell painted (icon + label), not the whole slot: on a
+                       cramped grid the label can sit a few pixels into the row below */
+                    float hy = (float)(c->gy + (sk / c->cols) * c->ch) + (c->ch - c->is - Sc(34)) / 2;
+                    float hx = (float)(c->gx + (sk % c->cols) * c->cw) + shift;
+                    LpRestoreRect(c, (int)hx + 4, (int)hy - 2, (int)c->cw - 8, (int)(c->is + Sc(42) + 4));
+                }
+            } else LpRestoreRect(c, 0, 0, c->W, c->H);   /* half-blitted: start the slow path from a clean backdrop */
+        }
+        if (!fast) {
+            for (int p = c->page - 1; p <= c->page + 1; p++) {
+                if (p < 0 || p >= pages) continue;
+                float shift = p * (float)c->W - c->off;
+                if (shift >= c->W || shift <= -c->W) continue;
+                for (int k = 0; k < c->per; k++) {
+                    int idx = p * c->per + k;
+                    if (idx >= cnt) break;
+                    float x = c->gx + (k % c->cols) * c->cw + shift, y = c->gy + (k / c->cols) * c->ch;
+                    if (idx == c->hover) FillRR(g, g_dark ? ARGBC(46, 255, 255, 255) : ARGBC(34, 0, 0, 0), x + 4, y + 2, c->cw - 8, c->ch - 8, 16);
+                    LpDrawCell(c, g, idx, x, y, tc, idx == c->dragSrc);
+                }
             }
         }
     }
@@ -9842,11 +9961,15 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (t >= 1.f) { c->alpha = 255; c->ready = 1; present = TRUE; }
             else { c->alpha = (int)(255 * (1.f - (1.f - t) * (1.f - t))); present = TRUE; }
         }
+        if (c->qDirty && GetTickCount() >= c->qDue) {   /* one rebuild per typing pause, not one per key */
+            c->qDirty = 0;
+            redraw = TRUE;
+        }
         float target = c->page * (float)c->W;
         if (!c->swiping && fabsf(c->off - target) > 0.5f) {
-            c->off += (target - c->off) * 0.26f;
+            c->off += (target - c->off) * 0.15f;
             if (fabsf(c->off - target) < 0.6f) c->off = target;
-            if (GetTickCount() - c->lastDraw >= 22) redraw = TRUE;   /* ~45 fps is enough for a page slide */
+            if (GetTickCount() - c->lastDraw >= 12) redraw = TRUE;   /* ~60-80 fps: the slide is two pixel copies now */
             else present = TRUE;
         }
         if (!c->swiping && !c->dragging && fabsf(c->off - target) <= 0.5f) {
@@ -9898,7 +10021,7 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 else if (c->press >= 0 && c->q[0] && abs(dx) > Sc(14) && abs(dx) > abs(dy)) { c->swiping = 1; c->press = -1; }
             }
             if (c->swiping) c->off = c->offStart - dx;
-            if (GetTickCount() - c->lastDraw >= 16) LpDraw(c, h);   /* at most ~60 fps: no redraw per mouse event */
+            if (GetTickCount() - c->lastDraw >= 10) LpDraw(c, h);   /* at most ~100 fps: no redraw per mouse event */
             return 0;
         }
         int hv = -1, fh = -1;
@@ -10181,7 +10304,11 @@ static LRESULT CALLBACK LpProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else return 0;
         c->page = 0; c->off = 0; c->openFold = -1;
         LpFilter(c);
-        LpDraw(c, h);
+        c->qDirty = 1;
+        c->qDue = GetTickCount() + 70;
+        /* first key of a burst paints at once, the rest are coalesced: a fast typist used to force a
+           full page rebuild (30 icons + 30 labels) for every single character */
+        if (GetTickCount() - c->lastDraw >= 70) { c->qDirty = 0; LpDraw(c, h); }
         return 0;
     }
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && c->ready && !c->inMenu) c->done = 1; return 0;
@@ -10239,9 +10366,11 @@ static void ShowLaunchpad(void) {
         gMenuOpen = TRUE;
         gLpOpen = TRUE;
         ClosePreview();
-        SetTimer(h, 1, 15, NULL);
+        timeBeginPeriod(1);           /* WM_TIMER at 8 ms: without it the slide falls back to 15.6 ms steps */
+        SetTimer(h, 1, 8, NULL);
         MSG msg;
         while (!c->done && GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        timeEndPeriod(1);
         LpFolderCleanup(c);
         LpSave(c);
         gMenuOpen = FALSE;
@@ -10253,11 +10382,13 @@ static void ShowLaunchpad(void) {
         DestroyWindow(h);
         g_lpWnd = NULL;
         busy = NULL;
+        LpBgFree(c);
         CanvasFree(&c->cv);
         g_popupClosedTick = GetTickCount();
         LogEvent(L"launchpad-close", 0);
     }
 cleanup:
+    LpBgFree(c);
     LpCacheFree(c);
     for (int i = 0; c->a && i < c->na; i++) if (c->a[i].icon) GdipDisposeImage(c->a[i].icon);
     if (c->a) HeapFree(GetProcessHeap(), 0, c->a);
@@ -10341,7 +10472,7 @@ enum {
     IDM_AUTOSTART, IDM_ZOOM, IDM_ADDURL, IDM_ADDFILE, IDM_ADDFOLDER, IDM_ADDSEP_END, IDM_DELSEP, IDM_PIN, IDM_ICON_FILE,
     IDM_ICON_URL, IDM_ICON_RESET, IDM_UNGROUP, IDM_EMPTYBIN, IDM_ADDGROUP, IDM_ADDTRASH, IDM_NEWINST, IDM_LOCK, IDM_HIDE,
     IDM_SETICON, IDM_NEWSC, IDM_FOLDERFAN, IDM_NOTES, IDM_OPENFOLDER, IDM_NOTEOFF, IDM_ADDTEMPGRP, IDM_CLEARTEMP, IDM_LAUNCHPAD, IDM_GROUPWIDE, IDM_CLOSEAPP, IDM_COPYFILE, IDM_CLOSEWIN,
-    IDM_TASKMGR, IDM_MULTIMODE, IDM_TRAYREMOVE
+    IDM_TASKMGR, IDM_MULTIMODE, IDM_TRAYREMOVE, IDM_SPLIT3, IDM_SPLIT4
 };
 
 typedef struct { HMENU menu; HWND windows[128]; int count; } TrayPicker;
@@ -10458,6 +10589,34 @@ static void DoAddSep(int idx) {
     Kick();
 }
 
+/* A divider is an ordinary item, so N-1 of them make N sections. Doing that by hand means adding
+   a divider, dragging it into place, adding another ... so this lays the dividers out evenly over
+   the pinned icons in one go. Existing plain dividers are replaced; temporary / tray dividers and
+   running-window slots are left alone. */
+static void DoSplitEven(int want) {
+    if (want < 2 || want > 5) return;
+    int total = 0;
+    for (int i = 0; i < nItems; i++)
+        if (!items[i].temp && items[i].type != T_SEP && items[i].type != T_WIN && items[i].type != T_TRAY) total++;
+    if (total < want) return;   /* fewer icons than sections: leave the layout untouched */
+    for (int i = nItems - 1; i >= 0; i--)
+        if (items[i].type == T_SEP && !items[i].temp) RemoveItem(i);
+    for (int s = want - 1; s >= 1; s--) {   /* highest target first, so the lower indices stay valid */
+        int after = (int)((long long)total * s / want), seen = 0, at = nItems;
+        for (int i = 0; i < nItems; i++) {
+            if (items[i].type == T_SEP || items[i].type == T_WIN || items[i].type == T_TRAY) continue;
+            if (seen == after) { at = i; break; }
+            seen++;
+        }
+        Item sp;
+        FillItem(&sp, T_SEP, 0, L"", L"", NULL);
+        InsertItemStruct(at, &sp, FALSE);
+    }
+    ScheduleSave();
+    UpdateGeometry();
+    Kick();
+}
+
 /* Ctrl+Alt+D: bring the dock out from any window, from any full-screen app, from anywhere. A second
    press puts it away again. Summoning sets a short grace period so auto-hide cannot pull it straight
    back in while the pointer is still on its way to the dock. */
@@ -10555,6 +10714,8 @@ static void HandleCmd(int id) {
     case IDM_NEWSC: DoNewShortcut(g_hset); break;
     case IDM_OPENFOLDER: if (i >= 0) LaunchItem(i, TRUE); break;
     case IDM_ADDSEP_AFTER: DoAddSep(i >= 0 ? i + 1 : -1); break;
+    case IDM_SPLIT3: DoSplitEven(3); break;
+    case IDM_SPLIT4: DoSplitEven(4); break;
     case IDM_ADDGROUP: NewEmptyGroup(FALSE); UpdateGeometry(); Kick(); break;
     case IDM_ADDTEMPGRP: NewEmptyGroup(TRUE); UpdateGeometry(); Kick(); break;
     case IDM_GROUPWIDE:
@@ -10640,6 +10801,11 @@ static void ShowMenuAt(int item, BOOL fromTray) {
         n = CmAdd(m, n, IDM_NEWSC, L"新建快捷方式…", 0);
         n = CmAdd(m, n, IDM_ADDGROUP, L"新建应用组", 0);
         n = CmAdd(m, n, IDM_ADDTEMPGRP, L"新建临时周转组（重启后清空）", 0);
+        if (cfg.cmSep) {
+            n = CmAdd(m, n, IDM_ADDSEP_AFTER, L"添加一条分割线", 0);
+            n = CmAdd(m, n, IDM_SPLIT3, L"整理成 3 段（按图标数均分，替换现有分割线）", 0);
+            n = CmAdd(m, n, IDM_SPLIT4, L"整理成 4 段（按图标数均分，替换现有分割线）", 0);
+        }
         n = CmAdd(m, n, 0, L"", CM_SEP);
     }
     n = AddCommon(m, n);
